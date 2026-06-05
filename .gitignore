@@ -1,0 +1,25 @@
+**/__pycache__
+**/.DS_Store
+**/**.ipynb
+**/.dockerignore
+**/.bedrock_agentcore.yaml
+**/**.egg-info
+**/.claude/**
+**/.venv/**
+**/.ipynb_checkpoints/**
+**/.chat_logs/**
+**/.mcp.json
+**/.env
+**/data_ingestion/**
+**/src/agent/chat_logs/**
+**/src/frontend/chat_logs/**
+
+
+# Build artifacts
+build/
+dist/
+**/cdk.out/**
+
+# Config with real credentials (use config.json.example as template)
+src/agent/config.json
+

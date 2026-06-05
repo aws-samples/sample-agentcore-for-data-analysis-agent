@@ -1,0 +1,6 @@
+strands-agents
+botocore
+strands-agents-tools
+aurora_dsql_psycopg
+"psycopg[binary,pool]"
+psycopg2-binary

@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Data Explorer</title>
+
+<!-- Markdown -->
+<script src="/static/vendor/marked.min.js"></script>
+
+<!-- Syntax highlighting -->
+<link rel="stylesheet" href="/static/vendor/highlight-github.min.css">
+<script src="/static/vendor/highlight.min.js"></script>
+
+<style>
+/* ================================================================
+   TOKENS
+   ================================================================ */
+:root {
+  --bg:          #f5f0eb;
+  --surface:     #faf7f4;
+  --text:        #2c2420;
+  --text-sec:    #6b5e54;
+  --accent:      #c4a882;
+  --accent-dark: #a89279;
+  --agent-bg:    #f0ebe4;
+  --user-bg:     #e8ddd0;
+  --border:      #d4c8b8;
+  --code-bg:     #ebe4da;
+  --shadow:      rgba(107, 94, 84, 0.08);
+  --radius:      20px;
+  --radius-sm:   12px;
+}
+
+/* ================================================================
+   RESET & BASE
+   ================================================================ */
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+html, body {
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-size: 15px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ================================================================
+   APP SHELL
+   ================================================================ */
+#app {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 0 24px;
+  min-height: 100vh;
+}
+
+/* Landing: vertically center the input area */
+#app.landing {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  height: 100vh;
+}
+
+/* Conversation: normal document flow, input sticks to bottom */
+#app.conversation {
+  display: block;
+  padding-bottom: 100px; /* space for sticky input */
+}
+
+/* ================================================================
+   HEADER / GREETING  (landing only)
+   ================================================================ */
+#greeting {
+  text-align: center;
+  margin-bottom: 32px;
+  transition: opacity 0.35s ease, transform 0.35s ease;
+}
+#app.conversation #greeting {
+  display: none;
+}
+
+#greeting h1 {
+  font-size: 1.5rem;
+  font-weight: 400;
+  color: var(--text-sec);
+  letter-spacing: -0.01em;
+}
+#greeting p {
+  font-size: 0.9rem;
+  color: var(--text-sec);
+  margin-top: 6px;
+}
+
+/* Small brand mark in conversation mode */
+#topbar {
+  display: none;
+  padding: 18px 0 8px;
+  text-align: center;
+  flex-shrink: 0;
+  position: relative;
+}
+#app.conversation #topbar {
+  display: block;
+}
+#topbar span {
+  font-size: 0.8rem;
+  font-weight: 500;
+  color: var(--accent-dark);
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+#agent-title {
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+#agent-title:hover {
+  color: var(--text);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* Agent graph popover */
+#agent-graph-popover {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 32px rgba(107, 94, 84, 0.18);
+  padding: 16px;
+  z-index: 100;
+  animation: popoverIn 0.2s ease both;
+}
+#agent-graph-popover.hidden {
+  display: none;
+}
+#agent-graph-popover img {
+  display: block;
+  max-height: 70vh;
+  max-width: min(400px, 80vw);
+  height: auto;
+  border-radius: 8px;
+}
+@keyframes popoverIn {
+  from { opacity: 0; transform: translateX(-50%) translateY(-4px); }
+  to   { opacity: 1; transform: translateX(-50%) translateY(0); }
+}
+
+/* ================================================================
+   MESSAGES AREA
+   ================================================================ */
+#messages {
+  display: none;
+  padding: 12px 0 16px;
+}
+#app.conversation #messages {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  animation: fadeUp 0.4s ease both;
+}
+
+@keyframes fadeUp {
+  from { opacity: 0; transform: translateY(12px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* ================================================================
+   MESSAGE BUBBLES
+   ================================================================ */
+.msg {
+  animation: msgIn 0.3s ease both;
+}
+@keyframes msgIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to   { opacity: 1; transform: translateY(0); }
+}
+
+/* — User — */
+.msg-user {
+  align-self: flex-end;
+  max-width: 75%;
+  background: var(--user-bg);
+  color: var(--text);
+  padding: 12px 18px;
+  border-radius: var(--radius) var(--radius) 6px var(--radius);
+  font-size: 0.95rem;
+  white-space: pre-wrap;
+}
+
+/* — Agent — */
+.msg-agent {
+  align-self: flex-start;
+  width: 100%;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  padding: 24px 28px;
+  border-radius: var(--radius);
+  box-shadow: 0 2px 16px var(--shadow);
+  font-size: 0.935rem;
+  overflow-x: auto;
+}
+
+/* ================================================================
+   MARKDOWN CONTENT INSIDE AGENT MESSAGES
+   ================================================================ */
+
+/* Headings */
+.msg-agent h1, .msg-agent h2, .msg-agent h3,
+.msg-agent h4, .msg-agent h5, .msg-agent h6 {
+  color: var(--text);
+  margin: 1.4em 0 0.5em;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.msg-agent h1:first-child, .msg-agent h2:first-child,
+.msg-agent h3:first-child { margin-top: 0; }
+
+.msg-agent h1 { font-size: 1.35rem; }
+.msg-agent h2 { font-size: 1.15rem; }
+.msg-agent h3 { font-size: 1.05rem; color: var(--accent-dark); }
+
+/* Paragraphs & lists */
+.msg-agent p { margin: 0.6em 0; }
+.msg-agent ul, .msg-agent ol { margin: 0.6em 0; padding-left: 1.4em; }
+.msg-agent li { margin: 0.25em 0; }
+.msg-agent li strong { color: var(--text); }
+
+/* Horizontal rules */
+.msg-agent hr {
+  border: none;
+  height: 1px;
+  background: var(--border);
+  margin: 1.5em 0;
+}
+
+/* Inline code */
+.msg-agent code:not(pre code) {
+  background: var(--code-bg);
+  color: var(--text);
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+  font-size: 0.88em;
+}
+
+/* Code blocks */
+.msg-agent pre {
+  background: #2c2420;
+  color: #e8ddd0;
+  padding: 16px 20px;
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  margin: 1em 0;
+  font-size: 0.85rem;
+  line-height: 1.55;
+}
+.msg-agent pre code {
+  background: none;
+  padding: 0;
+  color: inherit;
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+  font-size: inherit;
+}
+
+/* ================================================================
+   TABLES — the centerpiece for data agent responses
+   ================================================================ */
+.msg-agent table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  margin: 1.2em 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  font-size: 0.9rem;
+}
+
+.msg-agent thead th {
+  background: var(--user-bg);
+  color: var(--text);
+  font-weight: 500;
+  text-align: left;
+  padding: 11px 14px;
+  border-bottom: 2px solid var(--accent);
+  white-space: nowrap;
+}
+
+.msg-agent tbody td {
+  padding: 9px 14px;
+  border-bottom: 1px solid #ebe4da;
+  vertical-align: top;
+}
+
+.msg-agent tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.msg-agent tbody tr:hover {
+  background: var(--agent-bg);
+}
+
+/* Code inside table cells */
+.msg-agent td code, .msg-agent th code {
+  font-size: 0.85em;
+  padding: 1px 5px;
+}
+
+/* ================================================================
+   BLOCKQUOTES
+   ================================================================ */
+.msg-agent blockquote {
+  border-left: 3px solid var(--accent);
+  padding: 8px 16px;
+  margin: 1em 0;
+  color: var(--text-sec);
+  background: var(--agent-bg);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+/* ================================================================
+   STRONG / BOLD
+   ================================================================ */
+.msg-agent strong {
+  font-weight: 500;
+  color: var(--text);
+}
+
+/* ================================================================
+   LATENCY LABEL
+   ================================================================ */
+.msg-latency {
+  font-size: 0.75rem;
+  color: var(--text);
+  margin-top: 10px;
+  text-align: right;
+  font-family: ui-monospace, 'SF Mono', 'Cascadia Code', Menlo, Consolas, monospace;
+}
+
+/* ================================================================
+   THINKING INDICATOR
+   ================================================================ */
+.thinking {
+  align-self: flex-start;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 16px 0;
+  animation: msgIn 0.3s ease both;
+}
+.thinking-dots {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.thinking-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.thinking-dot:nth-child(1) { animation: pulse 1.4s ease-in-out infinite 0s; }
+.thinking-dot:nth-child(2) { animation: pulse 1.4s ease-in-out infinite 0.2s; }
+.thinking-dot:nth-child(3) { animation: pulse 1.4s ease-in-out infinite 0.4s; }
+
+@keyframes pulse {
+  0%, 100% { opacity: 0.3; transform: scale(0.85); }
+  50%      { opacity: 1;   transform: scale(1.1); }
+}
+
+.thinking-hint {
+  font-size: 0.8rem;
+  color: var(--border);
+  opacity: 0;
+  transition: opacity 0.5s ease;
+}
+.thinking-hint.visible {
+  opacity: 1;
+}
+
+/* ================================================================
+   INPUT AREA
+   ================================================================ */
+#input-area {
+  padding: 16px 0 24px;
+}
+
+/* In conversation mode, stick to the bottom of the viewport */
+#app.conversation #input-area {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 16px 24px 24px;
+  background: linear-gradient(to bottom, transparent, var(--bg) 12px);
+}
+
+#input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  background: var(--surface);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius);
+  padding: 6px 8px 6px 20px;
+  box-shadow: 0 2px 20px var(--shadow);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+#input-wrap:focus-within {
+  border-color: var(--accent-dark);
+  box-shadow: 0 4px 24px rgba(107, 94, 84, 0.13);
+}
+
+#prompt {
+  flex: 1;
+  border: none;
+  outline: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 1rem;
+  color: var(--text);
+  padding: 10px 0;
+  resize: none;
+  min-height: 44px;
+  max-height: 140px;
+  line-height: 1.5;
+}
+#prompt::placeholder {
+  color: var(--text-sec);
+}
+
+#send-btn {
+  flex-shrink: 0;
+  width: 42px;
+  height: 42px;
+  border: none;
+  border-radius: 14px;
+  background: var(--accent);
+  color: white;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.2s ease, transform 0.15s ease;
+}
+#send-btn:hover {
+  background: var(--accent-dark);
+}
+#send-btn:active {
+  transform: scale(0.93);
+}
+#send-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+  transform: none;
+}
+#send-btn svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* ================================================================
+   UTILITIES
+   ================================================================ */
+.sr-only {
+  position: absolute; width: 1px; height: 1px;
+  padding: 0; margin: -1px; overflow: hidden;
+  clip: rect(0,0,0,0); border: 0;
+}
+</style>
+</head>
+
+<body>
+<div id="app" class="landing">
+
+  <!-- Topbar (conversation mode) -->
+  <div id="topbar">
+    <span id="agent-title">Data Exploration Agent</span>
+    <div id="agent-graph-popover" class="hidden">
+      <img src="/agent_graph.png" alt="Agent architecture graph" />
+    </div>
+  </div>
+
+  <!-- Greeting (landing mode) -->
+  <div id="greeting">
+    <h1>Ask me anything about your data</h1>
+    <p>Tables, schemas, or just ask me to complete the analysis for you</p>
+  </div>
+
+  <!-- Messages -->
+  <div id="messages"></div>
+
+  <!-- Input -->
+  <div id="input-area">
+    <div id="input-wrap">
+      <textarea id="prompt" rows="1" placeholder="Ask about your data..." aria-label="Message"></textarea>
+      <button id="send-btn" aria-label="Send">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <line x1="5" y1="12" x2="19" y2="12"></line>
+          <polyline points="12 5 19 12 12 19"></polyline>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+</div>
+
+<script>
+// ================================================================
+// STATE
+// ================================================================
+const state = {
+  sessionId: null,
+  isLanding: true,
+  isLoading: false,
+};
+
+// DOM
+const appEl      = document.getElementById('app');
+const messagesEl = document.getElementById('messages');
+const promptEl   = document.getElementById('prompt');
+const sendBtn    = document.getElementById('send-btn');
+
+// Configure marked for GFM tables
+marked.setOptions({
+  gfm: true,
+  breaks: false,
+  highlight: function(code, lang) {
+    if (lang && hljs.getLanguage(lang)) {
+      return hljs.highlight(code, { language: lang }).value;
+    }
+    return hljs.highlightAuto(code).value;
+  },
+});
+
+// ================================================================
+// TRANSITION
+// ================================================================
+function transitionToConversation() {
+  if (!state.isLanding) return;
+  state.isLanding = false;
+  appEl.classList.remove('landing');
+  appEl.classList.add('conversation');
+}
+
+// ================================================================
+// RENDER MESSAGES
+// ================================================================
+function addUserMessage(text) {
+  const div = document.createElement('div');
+  div.className = 'msg msg-user';
+  div.textContent = text;
+  messagesEl.appendChild(div);
+  scrollToBottom();
+}
+
+function addAgentMessage(markdown, latencyMs) {
+  const div = document.createElement('div');
+  div.className = 'msg msg-agent';
+  div.innerHTML = marked.parse(markdown);
+  // Re-highlight any code blocks marked didn't catch
+  div.querySelectorAll('pre code').forEach(block => hljs.highlightElement(block));
+  // Append latency fine print
+  if (latencyMs != null) {
+    const label = document.createElement('div');
+    label.className = 'msg-latency';
+    const secs = (latencyMs / 1000).toFixed(1);
+    const timeStr = secs >= 60
+      ? `${Math.floor(secs / 60)}m ${(secs % 60).toFixed(0)}s`
+      : `${secs}s`;
+    label.textContent = `It took the agent ${timeStr} to run the analysis`;
+    div.appendChild(label);
+  }
+  messagesEl.appendChild(div);
+  scrollToBottom();
+}
+
+function scrollToBottom() {
+  requestAnimationFrame(() => {
+    window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' });
+  });
+}
+
+// ================================================================
+// THINKING INDICATOR
+// ================================================================
+let thinkingHintTimer = null;
+
+function showThinking() {
+  const el = document.createElement('div');
+  el.className = 'thinking';
+  el.id = 'thinking';
+  el.innerHTML = `
+    <div class="thinking-dots">
+      <div class="thinking-dot"></div>
+      <div class="thinking-dot"></div>
+      <div class="thinking-dot"></div>
+    </div>
+    <div class="thinking-hint" id="thinking-hint">This may take a few minutes for deep analysis&hellip;</div>
+  `;
+  messagesEl.appendChild(el);
+  scrollToBottom();
+
+  // Show hint after 10 seconds
+  thinkingHintTimer = setTimeout(() => {
+    const hint = document.getElementById('thinking-hint');
+    if (hint) hint.classList.add('visible');
+  }, 10000);
+}
+
+function hideThinking() {
+  clearTimeout(thinkingHintTimer);
+  const el = document.getElementById('thinking');
+  if (el) el.remove();
+}
+
+// ================================================================
+// API
+// ================================================================
+async function sendMessage(text) {
+  state.isLoading = true;
+  sendBtn.disabled = true;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), 30 * 60 * 1000); // 30 min
+
+  try {
+    const resp = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message: text,
+        session_id: state.sessionId,
+      }),
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      const err = await resp.text();
+      throw new Error(`Agent error (${resp.status}): ${err}`);
+    }
+
+    const data = await resp.json();
+    state.sessionId = data.session_id;
+    return data.response;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      throw new Error('Request timed out after 30 minutes. Please try a simpler query.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeoutId);
+    state.isLoading = false;
+    sendBtn.disabled = false;
+  }
+}
+
+// ================================================================
+// SUBMIT HANDLER
+// ================================================================
+async function handleSubmit() {
+  const text = promptEl.value.trim();
+  if (!text || state.isLoading) return;
+
+  promptEl.value = '';
+  autoResize();
+  transitionToConversation();
+  addUserMessage(text);
+  showThinking();
+
+  const t0 = performance.now();
+  try {
+    const response = await sendMessage(text);
+    const elapsed = performance.now() - t0;
+    hideThinking();
+    addAgentMessage(response, elapsed);
+  } catch (err) {
+    hideThinking();
+    addAgentMessage(`**Error:** ${err.message}`);
+  }
+
+  promptEl.focus();
+}
+
+// ================================================================
+// AUTO-RESIZE TEXTAREA
+// ================================================================
+function autoResize() {
+  promptEl.style.height = 'auto';
+  promptEl.style.height = Math.min(promptEl.scrollHeight, 140) + 'px';
+}
+
+// ================================================================
+// EVENT LISTENERS
+// ================================================================
+sendBtn.addEventListener('click', handleSubmit);
+
+promptEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    handleSubmit();
+  }
+});
+
+promptEl.addEventListener('input', autoResize);
+
+// ================================================================
+// AGENT GRAPH POPOVER
+// ================================================================
+const agentTitle = document.getElementById('agent-title');
+const popover = document.getElementById('agent-graph-popover');
+
+agentTitle.addEventListener('click', (e) => {
+  e.stopPropagation();
+  popover.classList.toggle('hidden');
+});
+
+popover.addEventListener('click', (e) => {
+  e.stopPropagation();
+});
+
+document.addEventListener('click', () => {
+  if (!popover.classList.contains('hidden')) {
+    popover.classList.add('hidden');
+  }
+});
+
+// Focus input on load
+promptEl.focus();
+</script>
+</body>
+</html>

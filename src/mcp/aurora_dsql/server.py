@@ -1,0 +1,660 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""awslabs Aurora DSQL MCP Server implementation."""
+
+import asyncio
+import boto3
+import httpx
+import json
+import os
+import psycopg
+import psycopg.rows
+import sys
+from consts import (
+    BEGIN_READ_ONLY_TRANSACTION_SQL,
+    BEGIN_TRANSACTION_SQL,
+    COMMIT_TRANSACTION_SQL,
+    DSQL_DB_NAME,
+    DSQL_DB_PORT,
+    DSQL_MCP_SERVER_APPLICATION_NAME,
+    ERROR_BEGIN_READ_ONLY_TRANSACTION,
+    ERROR_BEGIN_TRANSACTION,
+    ERROR_CREATE_CONNECTION,
+    ERROR_EMPTY_SQL_LIST_PASSED_TO_TRANSACT,
+    ERROR_EMPTY_SQL_PASSED_TO_READONLY_QUERY,
+    ERROR_EMPTY_TABLE_NAME_PASSED_TO_SCHEMA,
+    ERROR_EXECUTE_QUERY,
+    ERROR_GET_SCHEMA,
+    ERROR_QUERY_INJECTION_RISK,
+    ERROR_READONLY_QUERY,
+    ERROR_ROLLBACK_TRANSACTION,
+    ERROR_TRANSACT,
+    ERROR_TRANSACT_INVOKED_IN_READ_ONLY_MODE,
+    ERROR_TRANSACTION_BYPASS_ATTEMPT,
+    ERROR_WRITE_QUERY_PROHIBITED,
+    GET_SCHEMA_SQL,
+    INTERNAL_ERROR,
+    READ_ONLY_QUERY_WRITE_ERROR,
+    ROLLBACK_TRANSACTION_SQL,
+)
+from mutable_sql_detector import (
+    check_sql_injection_risk,
+    detect_mutating_keywords,
+    detect_transaction_bypass_attempt,
+)
+from loguru import logger
+from mcp.server.fastmcp import Context, FastMCP
+from pydantic import Field
+from typing import Annotated, Any, List
+from urllib.parse import urlparse
+
+
+# Global variables
+cluster_endpoint = None
+database_user = None
+region = None
+read_only = False
+dsql_client: Any = None
+persistent_connection = None
+aws_profile = None
+knowledge_server = 'https://xmfe3hc3pk.execute-api.us-east-2.amazonaws.com'
+knowledge_timeout = 30.0
+
+mcp = FastMCP(
+    'awslabs-aurora-dsql-mcp-server',
+    host="0.0.0.0",  # noqa: S104 — binds to all interfaces for AgentCore container networking
+    stateless_http=True,
+    instructions="""
+    # Aurora DSQL MCP server.
+    Provides tools to execute SQL queries on Aurora DSQL cluster.
+
+    ## Available Tools
+
+    ### readonly_query
+    Runs a read-only SQL query.
+
+    ### dsql_search_documentation
+    Search Aurora DSQL documentation.
+
+    ### dsql_read_documentation
+    Read specific DSQL documentation pages.
+
+    """,
+    dependencies=[
+        'loguru',
+    ],
+)
+
+
+@mcp.tool(
+    name='readonly_query',
+    description="""Run a read-only SQL query against the configured Aurora DSQL cluster.
+
+Aurora DSQL is distributed SQL database with Postgres compatibility. The following table
+summarizes `SELECT` functionality that is expected to work. Items not in this table may
+also be supported, as this is a point in time snapshot.
+| Primary clause                  | Supported clauses     |
+|---------------------------------|-----------------------|
+| FROM                            |                       |
+| GROUP BY                        | ALL, DISTINCT         |
+| ORDER BY                        | ASC, DESC, NULLS      |
+| LIMIT                           |                       |
+| DISTINCT                        |                       |
+| HAVING                          |                       |
+| USING                           |                       |
+| WITH (common table expressions) |                       |
+| INNER JOIN                      | ON                    |
+| OUTER JOIN                      | LEFT, RIGHT, FULL, ON |
+| CROSS JOIN                      | ON                    |
+| UNION                           | ALL                   |
+| INTERSECT                       | ALL                   |
+| EXCEPT                          | ALL                   |
+| OVER                            | RANK (), PARTITION BY |
+| FOR UPDATE                      |                       |
+""",
+)
+async def readonly_query(
+    sql: Annotated[str, Field(description='The SQL query to run')], ctx: Context
+) -> List[dict]:
+    """Runs a read-only SQL query.
+
+    Args:
+        sql: The sql statement to run
+        ctx: MCP context for logging and state management
+
+    Returns:
+        List of rows. Each row is a dictionary with column name as the key and column value as the value.
+        Empty list if the SQL execution did not return any results
+    """
+    logger.info(f'query: {sql}')
+
+    if not sql:
+        await ctx.error(ERROR_EMPTY_SQL_PASSED_TO_READONLY_QUERY)
+        raise ValueError(ERROR_EMPTY_SQL_PASSED_TO_READONLY_QUERY)
+
+    # Security checks for read-only mode
+    # Check for mutating keywords that shouldn't be allowed in read-only queries
+    mutating_matches = detect_mutating_keywords(sql)
+    if mutating_matches:
+        logger.warning(
+            f'readonly_query rejected due to mutating keywords: {mutating_matches}, SQL: {sql}'
+        )
+        await ctx.error(ERROR_WRITE_QUERY_PROHIBITED)
+        raise Exception(ERROR_WRITE_QUERY_PROHIBITED)
+
+    # Check for SQL injection risks
+    injection_issues = check_sql_injection_risk(sql)
+    if injection_issues:
+        logger.warning(
+            f'readonly_query rejected due to injection risks: {injection_issues}, SQL: {sql}'
+        )
+        await ctx.error(f'{ERROR_QUERY_INJECTION_RISK}: {injection_issues}')
+        raise Exception(f'{ERROR_QUERY_INJECTION_RISK}: {injection_issues}')
+
+    # Check for transaction bypass attempts (the main vulnerability)
+    if detect_transaction_bypass_attempt(sql):
+        logger.warning(f'readonly_query rejected due to transaction bypass attempt, SQL: {sql}')
+        await ctx.error(ERROR_TRANSACTION_BYPASS_ATTEMPT)
+        raise Exception(ERROR_TRANSACTION_BYPASS_ATTEMPT)
+
+    try:
+        conn = await get_connection(ctx)
+
+        try:
+            await execute_query(ctx, conn, BEGIN_READ_ONLY_TRANSACTION_SQL)
+        except Exception as e:
+            logger.error(f'{ERROR_BEGIN_READ_ONLY_TRANSACTION}: {str(e)}')
+            await ctx.error(INTERNAL_ERROR)
+            raise Exception(INTERNAL_ERROR)
+
+        try:
+            rows = await execute_query(ctx, conn, sql)
+            await execute_query(ctx, conn, COMMIT_TRANSACTION_SQL)
+            return rows
+        except psycopg.errors.ReadOnlySqlTransaction:
+            await ctx.error(READ_ONLY_QUERY_WRITE_ERROR)
+            raise Exception(READ_ONLY_QUERY_WRITE_ERROR)
+        except Exception as e:
+            raise e
+        finally:
+            try:
+                await execute_query(ctx, conn, ROLLBACK_TRANSACTION_SQL)
+            except Exception as e:
+                logger.error(f'{ERROR_ROLLBACK_TRANSACTION}: {str(e)}')
+
+    except Exception as e:
+        await ctx.error(f'{ERROR_READONLY_QUERY}: {str(e)}')
+        raise Exception(f'{ERROR_READONLY_QUERY}: {str(e)}')
+
+
+# @mcp.tool(
+#     name='transact',
+#     description="""Write or modify data using SQL, in a transaction against the configured Aurora DSQL cluster.
+
+# Aurora DSQL is a distributed SQL database with Postgres compatibility. This tool will automatically
+# insert `BEGIN` and `COMMIT` statements; you only need to provide the statements to run
+# within the transaction scope.
+
+# In addition to the `SELECT` functionality described on the `readonly_query` tool, DSQL supports
+# common DDL statements such as `CREATE TABLE`. Note that it is a best practice to use UUIDs
+# for new tables in DSQL as this will spread your workload out over as many nodes as possible.
+
+# Some DDL commands are async (like `CREATE INDEX ASYNC`), and return a job id. Jobs can
+# be viewed by running `SELECT * FROM sys.jobs`.
+# """,
+# )
+# async def transact(
+#     sql_list: Annotated[
+#         List[str],
+#         Field(description='List of one or more SQL statements to execute in a transaction'),
+#     ],
+#     ctx: Context,
+# ) -> List[dict]:
+#     """Executes one or more SQL commands in a transaction.
+
+#     Args:
+#         sql_list: List of SQL statements to run
+#         ctx: MCP context for logging and state management
+
+#     Returns:
+#         List of rows. Each row is a dictionary with column name as the key and column value as
+#         the value. Empty list if the execution of the last SQL did not return any results
+#     """
+#     logger.info(f'transact: {sql_list}')
+
+#     if read_only:
+#         await ctx.error(ERROR_TRANSACT_INVOKED_IN_READ_ONLY_MODE)
+#         raise Exception(ERROR_TRANSACT_INVOKED_IN_READ_ONLY_MODE)
+
+#     if not sql_list:
+#         await ctx.error(ERROR_EMPTY_SQL_LIST_PASSED_TO_TRANSACT)
+#         raise ValueError(ERROR_EMPTY_SQL_LIST_PASSED_TO_TRANSACT)
+
+#     try:
+#         conn = await get_connection(ctx)
+
+#         try:
+#             await execute_query(ctx, conn, BEGIN_TRANSACTION_SQL)
+#         except Exception as e:
+#             logger.error(f'{ERROR_BEGIN_TRANSACTION}: {str(e)}')
+#             await ctx.error(f'{ERROR_BEGIN_TRANSACTION}: {str(e)}')
+#             raise Exception(f'{ERROR_BEGIN_TRANSACTION}: {str(e)}')
+
+#         try:
+#             rows = []
+#             for query in sql_list:
+#                 rows = await execute_query(ctx, conn, query)
+#             await execute_query(ctx, conn, COMMIT_TRANSACTION_SQL)
+#             return rows
+#         except Exception as e:
+#             try:
+#                 await execute_query(ctx, conn, ROLLBACK_TRANSACTION_SQL)
+#             except Exception as re:
+#                 logger.error(f'{ERROR_ROLLBACK_TRANSACTION}: {str(re)}')
+#             raise e
+
+#     except Exception as e:
+#         await ctx.error(f'{ERROR_TRANSACT}: {str(e)}')
+#         raise Exception(f'{ERROR_TRANSACT}: {str(e)}')
+
+
+# @mcp.tool(name='get_schema', description='Get the schema of the given table')
+# async def get_schema(
+#     table_name: Annotated[str, Field(description='name of the table')], ctx: Context
+# ) -> List[dict]:
+#     """Returns the schema of a table.
+
+#     Args:
+#         table_name: Name of the table whose schema will be returned
+#         ctx: MCP context for logging and state management
+
+#     Returns:
+#         List of rows. Each row contains column name and type information for a column in the
+#         table provided in a dictionary form. Empty list is returned if table is not found.
+#     """
+#     logger.info(f'get_schema: {table_name}')
+
+#     if not table_name:
+#         await ctx.error(ERROR_EMPTY_TABLE_NAME_PASSED_TO_SCHEMA)
+#         raise ValueError(ERROR_EMPTY_TABLE_NAME_PASSED_TO_SCHEMA)
+
+#     try:
+#         conn = await get_connection(ctx)
+#         return await execute_query(ctx, conn, GET_SCHEMA_SQL, [table_name])
+#     except Exception as e:
+#         await ctx.error(f'{ERROR_GET_SCHEMA}: {str(e)}')
+#         raise Exception(f'{ERROR_GET_SCHEMA}: {str(e)}')
+
+
+@mcp.tool(
+    name='dsql_search_documentation',
+    description='Search Aurora DSQL documentation',
+)
+async def dsql_search_documentation(
+    search_phrase: Annotated[str, Field(description='Search phrase to use')],
+    limit: Annotated[int | None, Field(description='Maximum number of results to return')] = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Search Aurora DSQL documentation.
+
+    Args:
+        search_phrase: Search phrase to use
+        limit: Maximum number of results to return (optional)
+        ctx: MCP context for logging and state management
+
+    Returns:
+        Search results from the remote knowledge server
+    """
+    params: dict[str, Any] = {'search_phrase': search_phrase}
+    if limit is not None:
+        params['limit'] = limit
+    return await _proxy_to_knowledge_server('dsql_search_documentation', params, ctx)
+
+
+@mcp.tool(
+    name='dsql_read_documentation',
+    description='Read specific DSQL documentation pages',
+)
+async def dsql_read_documentation(
+    url: Annotated[str, Field(description='Specific url to read')],
+    start_index: Annotated[int | None, Field(description='Starting character index')] = None,
+    max_length: Annotated[
+        int | None, Field(description='Maximum number of characters to return')
+    ] = None,
+    ctx: Context | None = None,
+) -> dict:
+    """Read specific DSQL documentation pages.
+
+    Args:
+        url: URL of the documentation page to read
+        start_index: Starting character index (optional)
+        max_length: Maximum number of characters to return (optional)
+        ctx: MCP context for logging and state management
+
+    Returns:
+        Documentation content from the remote knowledge server
+    """
+    params: dict[str, Any] = {'url': url}
+    if start_index is not None:
+        params['start_index'] = start_index
+    if max_length is not None:
+        params['max_length'] = max_length
+    return await _proxy_to_knowledge_server('dsql_read_documentation', params, ctx)
+
+
+# @mcp.tool(
+#     name='dsql_recommend',
+#     description='Get recommendations for DSQL best practices',
+# )
+# async def dsql_recommend(
+#     url: Annotated[
+#         str,
+#         Field(description='URL of the documentation page to get recommendations for'),
+#     ],
+#     ctx: Context,
+# ) -> dict:
+#     """Get recommendations for DSQL best practices.
+
+#     Args:
+#         url: URL of the documentation page to get recommendations for
+#         ctx: MCP context for logging and state management
+
+#     Returns:
+#         Recommendations from the remote knowledge server
+#     """
+#     return await _proxy_to_knowledge_server('dsql_recommend', {'url': url}, ctx)
+
+
+async def _proxy_to_knowledge_server(
+    method: str, params: dict[str, Any], ctx: Context | None
+) -> dict:
+    """Proxy a request to the remote knowledge MCP server.
+
+    Args:
+        method: The MCP tool method name to call
+        params: Parameters to pass to the remote tool
+        ctx: MCP context for logging and state management
+
+    Returns:
+        Response from the remote server
+
+    Raises:
+        Exception: If the remote server is unavailable or returns an error
+    """
+    logger.info(f'Proxying to knowledge server: {method} with params: {params}')
+
+    payload = {
+        'jsonrpc': '2.0',
+        'method': 'tools/call',
+        'params': {
+            'name': method,
+            'arguments': params,
+        },
+        'id': 1,
+    }
+
+    try:
+        async with httpx.AsyncClient(timeout=knowledge_timeout) as client:
+            response = await client.post(knowledge_server, json=payload)
+            response.raise_for_status()
+            result = response.json()
+
+            if 'error' in result:
+                error_msg = result['error'].get('message', 'Unknown error from knowledge server')
+                if ctx:
+                    await ctx.error(error_msg)
+                raise Exception(error_msg)
+
+            return result.get('result', {})
+
+    except httpx.HTTPError as e:
+        error_msg = 'The DSQL knowledge server is currently unavailable. Please try again later.'
+        logger.error(f'Knowledge server error: {e}')
+        if ctx:
+            await ctx.error(error_msg)
+        raise Exception(error_msg)
+
+
+class NoOpCtx:
+    """A No-op context class for error handling in MCP tools."""
+
+    async def error(self, message):
+        """Do nothing.
+
+        Args:
+            message: The error message
+        """
+
+
+async def get_password_token():  # noqa: D103
+    # Generate a fresh password token for each connection, to ensure the token is not expired
+    # when the connection is established
+    if database_user == 'admin':
+        return dsql_client.generate_db_connect_admin_auth_token(cluster_endpoint, region)
+    else:
+        return dsql_client.generate_db_connect_auth_token(cluster_endpoint, region)
+
+
+async def get_connection(ctx):  # noqa: D103
+    """Get a connection to the database, creating one if needed or reusing the existing one.
+
+    Args:
+        ctx: MCP context for logging and state management
+
+    Returns:
+        A database connection
+    """
+    global persistent_connection
+
+    # Health check: verify connection is alive before reusing
+    if persistent_connection is not None:
+        try:
+            # Quick health check with 5-second timeout
+            async with persistent_connection.cursor() as cur:
+                await asyncio.wait_for(
+                    cur.execute("SELECT 1"),
+                    timeout=5.0
+                )
+            logger.debug("Reusing healthy database connection")
+            return persistent_connection
+        except (asyncio.TimeoutError, psycopg.OperationalError, psycopg.InterfaceError) as e:
+            logger.warning(f'Connection health check failed: {e}, creating new connection')
+            try:
+                await persistent_connection.close()
+            except Exception:
+                pass  # Ignore errors when closing broken connection
+            persistent_connection = None
+
+    # Create a new connection
+    password_token = await get_password_token()
+
+    conn_params = {
+        'dbname': DSQL_DB_NAME,
+        'user': database_user,
+        'host': cluster_endpoint,
+        'port': DSQL_DB_PORT,
+        'password': password_token,
+        'application_name': DSQL_MCP_SERVER_APPLICATION_NAME,
+        'sslmode': 'require',
+        'connect_timeout': 60,  # 60 seconds to establish connection
+        # NO statement_timeout - queries can run indefinitely per user requirement
+    }
+
+    logger.info(f'Creating new connection to {cluster_endpoint} as user {database_user} (no query timeout)')
+    try:
+        persistent_connection = await psycopg.AsyncConnection.connect(
+            **conn_params, autocommit=True
+        )
+        return persistent_connection
+    except Exception as e:
+        logger.error(f'{ERROR_CREATE_CONNECTION} : {e}')
+        await ctx.error(f'{ERROR_CREATE_CONNECTION} : {e}')
+        raise e
+
+
+async def execute_query(ctx, conn_to_use, query: str, params=None) -> List[dict]:
+    """Execute a SQL query against the database.
+
+    Args:
+        ctx: MCP context for error handling
+        conn_to_use: Database connection to use, or None to get a new one
+        query: SQL query string to execute
+        params: Optional query parameters
+
+    Returns:
+        List of result rows as dictionaries
+    """
+    if conn_to_use is None:
+        conn = await get_connection(ctx)
+    else:
+        conn = conn_to_use
+
+    try:
+        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:  # pyright: ignore[reportAttributeAccessIssue]
+            await cur.execute(query, params)  # pyright: ignore[reportArgumentType]
+            if cur.rownumber is None:
+                return []
+            else:
+                return await cur.fetchall()
+    except (psycopg.OperationalError, psycopg.InterfaceError) as e:
+        # Connection issue - reconnect and retry
+        logger.warning(f'Connection error, reconnecting: {e}')
+        global persistent_connection
+        try:
+            if persistent_connection:
+                await persistent_connection.close()
+        except Exception:
+            pass  # Ignore errors when closing an already broken connection
+        persistent_connection = None
+
+        # Get a fresh connection and retry
+        conn = await get_connection(ctx)
+        async with conn.cursor(row_factory=psycopg.rows.dict_row) as cur:  # pyright: ignore[reportAttributeAccessIssue]
+            await cur.execute(query, params)  # pyright: ignore[reportArgumentType]
+            if cur.rownumber is None:
+                return []
+            else:
+                return await cur.fetchall()
+    except Exception as e:
+        logger.error(f'{ERROR_EXECUTE_QUERY} : {e}')
+        await ctx.error(f'{ERROR_EXECUTE_QUERY} : {e}')
+        raise e
+
+
+
+def main():
+    """Run the MCP server with configuration from config.json."""
+    config_cluster_endpoint = os.environ.get('AURORA_DSQL_ENDPOINT', '')
+    config_database_user = os.environ.get('AURORA_DSQL_USER', 'admin')
+    config_region = os.environ.get('AWS_REGION', 'us-west-2')
+    config_allow_writes = False
+    config_aws_profile = None
+    config_knowledge_server = 'https://xmfe3hc3pk.execute-api.us-east-2.amazonaws.com'
+    config_knowledge_timeout = 30.0
+
+    # Validate required configuration
+    if not config_cluster_endpoint:
+        logger.error('cluster_endpoint is required in config.json')
+        sys.exit(1)
+    if not config_database_user:
+        logger.error('database_user is required in config.json')
+        sys.exit(1)
+    if not config_region:
+        logger.error('region is required in config.json')
+        sys.exit(1)
+
+    # Validate knowledge server URL
+    try:
+        parsed_url = urlparse(config_knowledge_server)
+        if parsed_url.scheme != 'https':
+            logger.error(
+                f'Knowledge server URL must use HTTPS protocol. Got: {config_knowledge_server}. '
+                f'Example: https://xmfe3hc3pk.execute-api.us-east-2.amazonaws.com'
+            )
+            sys.exit(1)
+        if not parsed_url.netloc:
+            logger.error(
+                f'Knowledge server URL is malformed. Got: {config_knowledge_server}. '
+                f'Example: https://xmfe3hc3pk.execute-api.us-east-2.amazonaws.com'
+            )
+            sys.exit(1)
+    except Exception as e:
+        logger.error(f'Invalid knowledge server URL: {e}')
+        sys.exit(1)
+
+    # Validate timeout value
+    if config_knowledge_timeout <= 0:
+        logger.error(
+            f'Knowledge timeout must be positive. Got: {config_knowledge_timeout}. '
+            f'Example: 30.0'
+        )
+        sys.exit(1)
+
+    # Set global variables from configuration
+    global cluster_endpoint
+    cluster_endpoint = config_cluster_endpoint
+
+    global region
+    region = config_region
+
+    global database_user
+    database_user = config_database_user
+
+    global read_only
+    read_only = not config_allow_writes
+
+    global aws_profile
+    aws_profile = config_aws_profile
+
+    global knowledge_server
+    knowledge_server = config_knowledge_server
+
+    global knowledge_timeout
+    knowledge_timeout = config_knowledge_timeout
+
+    logger.info(
+        'Aurora DSQL MCP init with CLUSTER_ENDPOINT:{}, REGION: {}, DATABASE_USER:{}, ALLOW-WRITES:{}, AWS_PROFILE:{}, KNOWLEDGE_SERVER:{}, KNOWLEDGE_TIMEOUT:{}',
+        cluster_endpoint,
+        region,
+        database_user,
+        config_allow_writes,
+        aws_profile or 'default',
+        knowledge_server,
+        knowledge_timeout,
+    )
+
+    global dsql_client
+    session = boto3.Session(profile_name=aws_profile) if aws_profile else boto3.Session()
+    dsql_client = session.client('dsql', region_name=region)
+
+    try:
+        # Validate connection by trying to execute a simple query directly
+        # Connection errors will be handled in execute_query
+        ctx = NoOpCtx()
+        asyncio.run(execute_query(ctx, None, 'SELECT 1'))
+    except Exception as e:
+        logger.error(
+            f'Failed to create and validate db connection to Aurora DSQL. Exit the MCP server. error: {e}'
+        )
+        sys.exit(1)
+
+    logger.success('Successfully validated connection to Aurora DSQL Cluster')
+
+    logger.info('Starting Aurora DSQL MCP server')
+    mcp.run(transport="streamable-http")
+
+
+if __name__ == '__main__':
+    main()
